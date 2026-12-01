@@ -25,7 +25,7 @@ const goalWatch = require("./goal-watch");
 
 /**
  * Nexora Desktop — a native macOS shell around Nexora Chat and Nexora Code,
- * served by the Nexora Console. Beyond dock presence and native downloads, the
+ * served by the Nexora Chat app (https://chat.nexoraintelligence.io). Beyond dock presence and native downloads, the
  * desktop app gives the agent LOCAL capabilities the web can't: file access and
  * a real shell on this machine — every request gated by a native permission
  * dialog (Allow / Always Allow this session, for requests a grant may cover /
@@ -39,25 +39,158 @@ const goalWatch = require("./goal-watch");
  * and Nexora Live (a microphone, a camera and a screen). See `isSignIn` and the
  * Live section further down.
  *
- *   NEXORA_DESKTOP_URL   override the app URL (e.g. http://localhost:3000/chat)
+ *   NEXORA_DESKTOP_URL   override the app URL (e.g. http://localhost:3000/chat).
+ *                        A development run (`electron .`) takes any http(s)
+ *                        address. An installed app takes it only when its
+ *                        origin is one of the app's own (BUILT_IN_ORIGINS);
+ *                        anything else is ignored, with a line on stderr.
  */
 
-const APP_URL = process.env.NEXORA_DESKTOP_URL || "https://nexora-chat-sandy.vercel.app/chat";
+// ---------------------------------------------------------------------------
+// Addresses: where the app lives, whose frames may call the bridge, which
+// popup is a sign-in, and what may be handed to the system to open.
+//
+// Everything between the two markers is plain JavaScript with no Electron in
+// it, and `test/shell-urls.js` evaluates it exactly as written — keep it that
+// way: constants and pure functions only, nothing from the rest of this file.
+// ---------------------------------------------------------------------------
+// <shell-urls>
+
+/** Nexora Chat on its own domain. Chat and Code are both served from it. */
+const DEFAULT_APP_URL = "https://chat.nexoraintelligence.io/chat";
+
+/**
+ * The app's own origins: the chat app's domain, and the address it had
+ * before, which still answers. Their frames may call the bridge — files and a
+ * shell on this Mac — so the list is short and written out: no pattern, and
+ * the console's origins are not on it (nothing here loads the console).
+ */
+const BUILT_IN_ORIGINS = Object.freeze(["https://chat.nexoraintelligence.io", "https://nexora-chat-sandy.vercel.app"]);
+
+/** Where Firebase serves the sign-in handler for this project — the web app's `authDomain`. */
+const FIREBASE_AUTH_ORIGIN = "https://nice-azimuth-310713.firebaseapp.com";
+const AUTH_PATH = "/__/auth/handler";
+
+/** What may be handed to the system to open: a web page over TLS, or a mail draft. */
+const EXTERNAL_SCHEMES = Object.freeze(["https:", "mailto:"]);
+
+/**
+ * The address the window loads. `override` is NEXORA_DESKTOP_URL.
+ *
+ * The origin of this address is trusted with the bridge, and an environment
+ * variable is whatever the app was started from — so an installed app does
+ * not let it name a new origin. It may pick between the app's own
+ * (BUILT_IN_ORIGINS, any path); anything else is ignored and the default is
+ * used. A development run is the developer's own machine and their own
+ * checkout: any http(s) address, as it always was.
+ *
+ * Returns `{ url }`, with `ignored` saying why when the override was not used.
+ */
+function resolveAppUrl(override, packaged) {
+  const asked = typeof override === "string" ? override.trim() : "";
+  if (!asked) return { url: DEFAULT_APP_URL };
+  let parsed;
+  try {
+    parsed = new URL(asked);
+  } catch {
+    return { url: DEFAULT_APP_URL, ignored: "it is not a URL" };
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return { url: DEFAULT_APP_URL, ignored: "it is not an http(s) address" };
+  }
+  if (!packaged || BUILT_IN_ORIGINS.includes(parsed.origin)) return { url: asked };
+  return { url: DEFAULT_APP_URL, ignored: `an installed app only accepts one of its own origins (${BUILT_IN_ORIGINS.join(", ")})` };
+}
+
+/** The origins whose frames may call the bridge: where the window lives, and the app's own. */
+function trustedOriginsFor(appUrl) {
+  return [...new Set([new URL(appUrl).origin, ...BUILT_IN_ORIGINS])];
+}
+
+/**
+ * Whether a popup's address is the sign-in handler: https, Firebase's handler
+ * path, and served by this project's Firebase auth domain or by one of the
+ * trusted origins itself (a deployment whose `authDomain` is its own domain).
+ * Whole origins — not "any host under firebaseapp.com", which anyone can
+ * register a project on, and not a host name on some other port.
+ *
+ * Google's and GitHub's own account pages are not listed, and do not need to
+ * be: the popup is always *opened* at the handler, and goes on to the
+ * provider by navigating itself, which nothing here decides.
+ */
+function isSignInUrl(rawUrl, trustedOrigins) {
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol !== "https:" || !url.pathname.startsWith(AUTH_PATH)) return false;
+    return url.origin === FIREBASE_AUTH_ORIGIN || trustedOrigins.includes(url.origin);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A link as it may be handed to the system — parsed and written back out —
+ * or null when it may not: anything that is not `https:` or `mailto:`.
+ * A page chooses these addresses, and "open with the default app" on a
+ * `file:`, `smb:` or app-specific link runs whatever is registered for it.
+ */
+function externalUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return null;
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  return EXTERNAL_SCHEMES.includes(url.protocol) ? url.toString() : null;
+}
+
+// </shell-urls>
+
+const appAddress = resolveAppUrl(process.env.NEXORA_DESKTOP_URL, app.isPackaged);
+if (appAddress.ignored) {
+  // The value is not echoed: it is somebody's environment, and this goes to a log.
+  console.warn(`[nexora-desktop] NEXORA_DESKTOP_URL was ignored: ${appAddress.ignored}. Loading ${DEFAULT_APP_URL}.`);
+}
+const APP_URL = appAddress.url;
 const HOME = new URL(APP_URL);
 
-// Origins whose frames may call the bridge and host the sign-in handler.
-// The standalone chat app is home; the console stays trusted through the
-// transition so an old NEXORA_DESKTOP_URL override keeps working. Chat and the
-// console now also answer on their own domains (chat.nexoraintelligence.io,
-// nexoraintelligence.io); the earlier addresses stay listed beside them.
-const TRUSTED_ORIGINS = new Set([
-  HOME.origin,
-  "https://nexora-chat-sandy.vercel.app",
-  "https://nexora-console-two.vercel.app",
-  "https://chat.nexoraintelligence.io",
-  "https://nexoraintelligence.io",
-]);
-const TRUSTED_HOSTNAMES = new Set([...TRUSTED_ORIGINS].map((o) => new URL(o).hostname));
+// Origins whose frames may call the bridge and host the sign-in handler: the
+// chat app on its own domain and at its earlier address, plus wherever a
+// development run was pointed. In an installed app HOME is always one of the
+// first two (`resolveAppUrl`), so nothing the environment says adds an origin.
+const TRUSTED_ORIGINS = new Set(trustedOriginsFor(APP_URL));
+
+/**
+ * Hand a link to the system browser or mail app — `https:` and `mailto:`
+ * only (`externalUrl`). Every address a page, a popup or the runtime supplied
+ * goes through here; anything else is dropped, with a line that names the
+ * scheme and not the address.
+ */
+function openExternal(rawUrl) {
+  const url = externalUrl(rawUrl);
+  if (!url) {
+    let scheme = "an address that is not a URL";
+    try {
+      scheme = `a ${new URL(String(rawUrl)).protocol} link`;
+    } catch {
+      // Said as it is.
+    }
+    console.warn(`[nexora-desktop] did not open ${scheme} outside the app: only https: and mailto: links are opened.`);
+    return false;
+  }
+  shell.openExternal(url).catch(() => undefined);
+  return true;
+}
+
+/**
+ * macOS's own Privacy & Security pane for the microphone or the camera. The
+ * one address opened that is not a web page: written here, never supplied.
+ */
+function openPrivacySettings(pane) {
+  if (pane !== "Microphone" && pane !== "Camera") return;
+  shell.openExternal(`x-apple.systempreferences:com.apple.preference.security?Privacy_${pane}`).catch(() => undefined);
+}
 
 let win = null;
 // Goals that run on the runtime, watched while this app runs — notifications,
@@ -1444,9 +1577,7 @@ async function macAccess(kind) {
     cancelId: 1,
     noLink: true,
   });
-  if (response === 0) {
-    void shell.openExternal(`x-apple.systempreferences:com.apple.preference.security?Privacy_${pane}`);
-  }
+  if (response === 0) openPrivacySettings(pane);
   return false;
 }
 
@@ -1594,18 +1725,13 @@ function wireScreenShare(ses) {
 // arrive. So the auth handler, and only the auth handler, opens in here.
 // ---------------------------------------------------------------------------
 
-const AUTH_PATH = "/__/auth/handler";
-
+/**
+ * This project's Firebase auth domain, or a trusted Nexora app serving the
+ * handler itself (`isSignInUrl`). Not "any host with this path", and not any
+ * project on firebaseapp.com — this window keeps its opener.
+ */
 function isSignIn(rawUrl) {
-  try {
-    const url = new URL(rawUrl);
-    if (url.protocol !== "https:" || !url.pathname.startsWith(AUTH_PATH)) return false;
-    // Firebase's own domain, or a trusted Nexora app serving the handler
-    // itself. Not "any host with this path" — this window keeps its opener.
-    return url.hostname.endsWith(".firebaseapp.com") || TRUSTED_HOSTNAMES.has(url.hostname);
-  } catch {
-    return false;
-  }
+  return isSignInUrl(rawUrl, [...TRUSTED_ORIGINS]);
 }
 
 /**
@@ -1738,7 +1864,7 @@ async function browserSignIn() {
   deviceSignInWindow = statusWin;
   // Links in the status page open in the system browser, never a child window.
   statusWin.webContents.setWindowOpenHandler(({ url }) => {
-    void shell.openExternal(url);
+    openExternal(url);
     return { action: "deny" };
   });
   statusWin.loadURL(
@@ -1752,7 +1878,8 @@ async function browserSignIn() {
     if (deviceSignInWindow === statusWin) deviceSignInWindow = null;
   });
 
-  void shell.openExternal(verificationUriComplete || verificationUri);
+  // The runtime names this address. Over anything but https it is not opened; the window above still shows the code.
+  openExternal(verificationUriComplete || verificationUri);
 
   const deadline = Date.now() + (Number(expiresIn) || 600) * 1000;
   let waitMs = Math.max(1, Number(interval) || 5) * 1000;
@@ -1840,7 +1967,7 @@ function createWindow() {
         },
       };
     }
-    void shell.openExternal(url);
+    openExternal(url);
     return { action: "deny" };
   });
 
@@ -1858,7 +1985,7 @@ function createWindow() {
       child.moveTop();
     });
     child.webContents.setWindowOpenHandler(({ url: next }) => {
-      void shell.openExternal(next);
+      openExternal(next);
       return { action: "deny" };
     });
   });
@@ -1866,7 +1993,7 @@ function createWindow() {
   win.webContents.on("will-navigate", (event, url) => {
     if (!isHomeOrigin(url)) {
       event.preventDefault();
-      void shell.openExternal(url);
+      openExternal(url);
     }
   });
 
@@ -2430,7 +2557,7 @@ function buildMenu() {
                   noLink: true,
                 });
                 if (response === 0) {
-                  void shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone");
+                  openPrivacySettings("Microphone");
                 }
               },
             },
@@ -2527,11 +2654,11 @@ function buildMenu() {
       submenu: [
         {
           label: "Open Nexora Chat in Browser",
-          click: () => shell.openExternal(new URL("/chat", HOME.origin).toString()),
+          click: () => openExternal(new URL("/chat", HOME.origin).toString()),
         },
         {
           label: "Open Nexora Code in Browser",
-          click: () => shell.openExternal(new URL("/code", HOME.origin).toString()),
+          click: () => openExternal(new URL("/code", HOME.origin).toString()),
         },
       ],
     },
