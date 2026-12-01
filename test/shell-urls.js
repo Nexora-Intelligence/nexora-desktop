@@ -72,10 +72,14 @@ test("with no override, an installed app and a development run both load the def
 
 test("an installed app takes an override only on one of its own origins — any path, nothing else", () => {
   for (const ok of [`${CHAT}/code`, `${CHAT_OLD}/chat`, `${CHAT_OLD}/chat?x=1`, "https://CHAT.nexoraintelligence.io/chat", `${CHAT}:443/chat`]) {
-    // What comes back is the parsed address (host in lower case, default port dropped): the one that was checked.
-    assert.deepEqual({ ...resolveAppUrl(ok, true) }, { url: new URL(ok).href }, ok);
+    assert.equal(resolveAppUrl(ok, true).ignored, undefined, ok);
+    assert.equal(new URL(resolveAppUrl(ok, true).url).origin, new URL(ok).origin, ok);
   }
   assert.deepEqual({ ...resolveAppUrl(`  ${CHAT_OLD}/chat  `, true) }, { url: `${CHAT_OLD}/chat` }, "trimmed");
+  // What comes back is the parsed address — host in lower case, default port dropped — written out here, not computed.
+  assert.deepEqual({ ...resolveAppUrl(`${CHAT}/code`, true) }, { url: "https://chat.nexoraintelligence.io/code" });
+  assert.deepEqual({ ...resolveAppUrl("https://CHAT.nexoraintelligence.io/chat", true) }, { url: "https://chat.nexoraintelligence.io/chat" });
+  assert.deepEqual({ ...resolveAppUrl("https://chat.nexoraintelligence.io:443/chat?x=1", true) }, { url: "https://chat.nexoraintelligence.io/chat?x=1" });
   const refused = [
     "https://evil.example/chat",
     "http://localhost:3000/chat",

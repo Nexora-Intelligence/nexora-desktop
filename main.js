@@ -1804,26 +1804,56 @@ function deviceStatusHtml(userCode, verificationUri) {
 </div></body></html>`;
 }
 
-/** Write a minted session into the web app's store and reload it, signed in. */
+/**
+ * Write a minted session into the web app's store and reload it, signed in.
+ * The session holds the API key, so it is written only into a page on the
+ * app's own origin. When the window is somewhere else (a load that failed,
+ * offline at start) the app is opened first and the session written once it
+ * has loaded; if it cannot be opened the person is told, not left signed out
+ * without a word.
+ */
 function applyDeviceSession(sess) {
   if (!win || win.isDestroyed() || !sess || !sess.apiKey) return;
   const payload = JSON.stringify({
     state: { apiKey: sess.apiKey, principal: sess.principal ?? null, orgName: sess.orgName ?? null },
     version: 0,
   });
-  // The session holds the API key: it is written only into a page on the app's own origin.
-  if (!isHomeOrigin(win.webContents.getURL())) return;
   const js =
     `try { localStorage.setItem('nexora.session', ${JSON.stringify(payload)}); ` +
     `localStorage.removeItem('nexora.apiKey'); } catch (e) {}`;
-  win.webContents
-    .executeJavaScript(js, true)
-    .then(() => {
-      if (win && !win.isDestroyed()) win.webContents.reload();
-    })
-    .catch(() => undefined);
   const who = sess.principal?.name ? `as ${sess.principal.name}` : "";
-  showNotification({ title: "Nexora Desktop", body: `Signed in ${who}.`.replace(/\s+/g, " ").trim(), force: true });
+  const write = () => {
+    if (!win || win.isDestroyed() || !isHomeOrigin(win.webContents.getURL())) return false;
+    win.webContents
+      .executeJavaScript(js, true)
+      .then(() => {
+        if (win && !win.isDestroyed()) win.webContents.reload();
+      })
+      .catch(() => undefined);
+    showNotification({ title: "Nexora Desktop", body: `Signed in ${who}.`.replace(/\s+/g, " ").trim(), force: true });
+    return true;
+  };
+  if (write()) return;
+  const notOpened = () =>
+    showNotification({ title: "Nexora Desktop", body: "Sign-in was approved, but Nexora could not be opened. Check your connection and sign in again.", force: true });
+  // One load decides it, either way: the session is not kept waiting for some later page.
+  const wc = win.webContents;
+  const settle = () => {
+    wc.off("did-finish-load", onLoad);
+    wc.off("did-fail-load", onFail);
+  };
+  const onLoad = () => {
+    settle();
+    if (!write()) notOpened();
+  };
+  const onFail = (_event, code, _description, _url, isMainFrame) => {
+    if (code === -3 || isMainFrame === false) return; // an aborted load, or a frame inside the page
+    settle();
+    notOpened();
+  };
+  wc.on("did-finish-load", onLoad);
+  wc.on("did-fail-load", onFail);
+  win.loadURL(APP_URL).catch(() => undefined);
 }
 
 async function browserSignIn() {
@@ -2003,7 +2033,14 @@ function createWindow() {
     }
   };
   win.webContents.on("will-navigate", stayHome);
-  win.webContents.on("will-redirect", stayHome);
+  // `will-navigate` is the main frame's; `will-redirect` is raised for every frame. A frame inside the page
+  // (an artifact's sandboxed iframe) that is redirected is not the window leaving home, and must not open
+  // the system browser on its own: only the main frame's redirect is held.
+  win.webContents.on("will-redirect", (event, url, _isInPlace, isMainFrame) => {
+    const main = typeof event.isMainFrame === "boolean" ? event.isMainFrame : isMainFrame;
+    if (main === false) return;
+    stayHome(event, url);
+  });
 
   // Generated PDFs/DOCX land in ~/Downloads and reveal in Finder.
   session.defaultSession.on("will-download", (_event, item) => {
