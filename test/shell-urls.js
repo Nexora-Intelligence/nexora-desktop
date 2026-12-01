@@ -72,7 +72,8 @@ test("with no override, an installed app and a development run both load the def
 
 test("an installed app takes an override only on one of its own origins — any path, nothing else", () => {
   for (const ok of [`${CHAT}/code`, `${CHAT_OLD}/chat`, `${CHAT_OLD}/chat?x=1`, "https://CHAT.nexoraintelligence.io/chat", `${CHAT}:443/chat`]) {
-    assert.deepEqual({ ...resolveAppUrl(ok, true) }, { url: ok }, ok);
+    // What comes back is the parsed address (host in lower case, default port dropped): the one that was checked.
+    assert.deepEqual({ ...resolveAppUrl(ok, true) }, { url: new URL(ok).href }, ok);
   }
   assert.deepEqual({ ...resolveAppUrl(`  ${CHAT_OLD}/chat  `, true) }, { url: `${CHAT_OLD}/chat` }, "trimmed");
   const refused = [
@@ -152,6 +153,9 @@ test("the sign-in popup: this project's Firebase handler, or a trusted origin se
   for (const no of [
     // Any other project on firebaseapp.com — which anyone can create.
     `https://evil-project.firebaseapp.com${AUTH_PATH}${query}`,
+    `${FIREBASE_AUTH_ORIGIN}${AUTH_PATH}X${query}`,
+    `${FIREBASE_AUTH_ORIGIN}${AUTH_PATH}/more${query}`,
+    `${CHAT}${AUTH_PATH}.html`,
     `https://nice-azimuth-310713-evil.firebaseapp.com${AUTH_PATH}`,
     `https://nice-azimuth-310714.firebaseapp.com${AUTH_PATH}`,
     `https://evil.nice-azimuth-310713.firebaseapp.com${AUTH_PATH}`,

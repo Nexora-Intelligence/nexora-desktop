@@ -98,7 +98,8 @@ function resolveAppUrl(override, packaged) {
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     return { url: DEFAULT_APP_URL, ignored: "it is not an http(s) address" };
   }
-  if (!packaged || BUILT_IN_ORIGINS.includes(parsed.origin)) return { url: asked };
+  // The parsed address, not the text that was asked for: what is checked here is exactly what gets loaded.
+  if (!packaged || BUILT_IN_ORIGINS.includes(parsed.origin)) return { url: parsed.href };
   return { url: DEFAULT_APP_URL, ignored: `an installed app only accepts one of its own origins (${BUILT_IN_ORIGINS.join(", ")})` };
 }
 
@@ -121,7 +122,7 @@ function trustedOriginsFor(appUrl) {
 function isSignInUrl(rawUrl, trustedOrigins) {
   try {
     const url = new URL(rawUrl);
-    if (url.protocol !== "https:" || !url.pathname.startsWith(AUTH_PATH)) return false;
+    if (url.protocol !== "https:" || url.pathname !== AUTH_PATH) return false;
     return url.origin === FIREBASE_AUTH_ORIGIN || trustedOrigins.includes(url.origin);
   } catch {
     return false;
@@ -1810,6 +1811,8 @@ function applyDeviceSession(sess) {
     state: { apiKey: sess.apiKey, principal: sess.principal ?? null, orgName: sess.orgName ?? null },
     version: 0,
   });
+  // The session holds the API key: it is written only into a page on the app's own origin.
+  if (!isHomeOrigin(win.webContents.getURL())) return;
   const js =
     `try { localStorage.setItem('nexora.session', ${JSON.stringify(payload)}); ` +
     `localStorage.removeItem('nexora.apiKey'); } catch (e) {}`;
@@ -1990,12 +1993,17 @@ function createWindow() {
     });
   });
 
-  win.webContents.on("will-navigate", (event, url) => {
+  // The window stays on the app's own origin. A link is one way off it; a
+  // redirect answered by a page on the origin is the other, and it must not
+  // carry the window (and its preload) somewhere else either.
+  const stayHome = (event, url) => {
     if (!isHomeOrigin(url)) {
       event.preventDefault();
       openExternal(url);
     }
-  });
+  };
+  win.webContents.on("will-navigate", stayHome);
+  win.webContents.on("will-redirect", stayHome);
 
   // Generated PDFs/DOCX land in ~/Downloads and reveal in Finder.
   session.defaultSession.on("will-download", (_event, item) => {
